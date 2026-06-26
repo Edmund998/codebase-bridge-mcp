@@ -80,7 +80,7 @@ stdio is launched as a local subprocess by the client: no URL, no tunnel, no tok
 **Claude Code:**
 
 ```sh
-claude mcp add codebase-bridge -- uv run /ABS/PATH/server.py --repo /ABS/PATH/your-repo
+claude mcp add codebase-bridge -- uv run --script /ABS/PATH/server.py --repo /ABS/PATH/your-repo
 ```
 
 **Claude Desktop:** edit `~/Library/Application Support/Claude/claude_desktop_config.json`
@@ -91,7 +91,7 @@ claude mcp add codebase-bridge -- uv run /ABS/PATH/server.py --repo /ABS/PATH/yo
   "mcpServers": {
     "codebase-bridge": {
       "command": "/opt/homebrew/bin/uv",
-      "args": ["run", "/ABS/PATH/server.py", "--repo", "/ABS/PATH/your-repo"]
+      "args": ["run", "--script", "/ABS/PATH/server.py", "--repo", "/ABS/PATH/your-repo"]
     }
   }
 }
@@ -107,7 +107,7 @@ claude.ai reaches servers from Anthropic's cloud, so it needs a public URL + tok
 
 ```sh
 export BRIDGE_TOKEN=$(openssl rand -hex 16); echo "token: $BRIDGE_TOKEN"
-uv run server.py --transport http --repo /ABS/PATH/your-repo   # 127.0.0.1:8765
+uv run --script server.py --transport http --repo /ABS/PATH/your-repo   # 127.0.0.1:8765
 cloudflared tunnel --url http://localhost:8765                  # new terminal
 ```
 

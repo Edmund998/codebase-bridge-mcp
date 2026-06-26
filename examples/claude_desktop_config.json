@@ -5,6 +5,7 @@
       "command": "/opt/homebrew/bin/uv",
       "args": [
         "run",
+        "--script",
         "/ABSOLUTE/PATH/TO/codebase-bridge-mcp/server.py",
         "--repo",
         "/ABSOLUTE/PATH/TO/your-repo"

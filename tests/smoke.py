@@ -15,7 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 def main():
     proc = subprocess.Popen(
-        ["uv", "run", "server.py"], cwd=str(ROOT),
+        ["uv", "run", "--script", "server.py"], cwd=str(ROOT),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, bufsize=1)
 
