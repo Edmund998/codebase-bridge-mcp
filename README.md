@@ -132,7 +132,10 @@ All knobs have CLI flags and/or env vars:
 | `BRIDGE_PORT` | — | `8765` | http listen port |
 | `BRIDGE_TIMEOUT` | — | `240` | per-call wall-clock cap (seconds) |
 | `BRIDGE_MODEL` | — | Claude Code default | default model for new threads / ephemeral calls |
-| — | `--insecure-no-auth` | off | allow http without a token (explicit opt-in) |
+| `BRIDGE_MAX_CONCURRENT` | — | `4` | cap on concurrent `claude` subprocesses (DoS/cost guard) |
+| `BRIDGE_THREAD_TTL` | — | `1800` | idle seconds before a thread session is dropped (`0` = never) |
+| `BRIDGE_MAX_THREADS` | — | `256` | live-thread cap before LRU eviction |
+| — | `--insecure-no-auth` | off | allow http without a token (explicit opt-in; refused on non-loopback host) |
 
 ## Security
 
@@ -155,19 +158,29 @@ before pointing it at anything sensitive.
 - **Argument-injection hardened.** The question and options are passed as a subprocess
   argv list after a `--` end-of-options separator, so a question or value starting with
   `-` cannot be reinterpreted as a `claude` flag (no shell is ever invoked).
+- **The server's own secrets aren't inherited.** `BRIDGE_*` env vars (including
+  `BRIDGE_TOKEN`) are stripped from the `claude` child's environment, so the agent
+  can't read them back (e.g. via `/proc/self/environ`) and leak the token that gates
+  the endpoint. Other host env vars are still inherited (claude needs them) and remain
+  readable — consistent with the integrity-not-confidentiality boundary above.
 - **http transport.** Refuses to start without `BRIDGE_TOKEN` (override with
-  `--insecure-no-auth`), binds `127.0.0.1` by default, and compares the bearer token in
-  constant time. For stronger setups, front the tunnel with Cloudflare Access.
+  `--insecure-no-auth`, itself refused on a non-loopback host), binds `127.0.0.1` by
+  default, and compares the bearer token in constant time. Concurrent `claude`
+  subprocesses are capped (`BRIDGE_MAX_CONCURRENT`) to bound CPU/cost. For stronger
+  setups, front the tunnel with Cloudflare Access.
 
 ## Known limitations
 
 - **State is in-memory and per-process.** Thread sessions and the cost ledger reset on
-  restart; there is no persistence (by design for now).
+  restart; there is no cross-restart persistence (by design for now). Idle threads are
+  dropped after `BRIDGE_THREAD_TTL` and evicted by LRU past `BRIDGE_MAX_THREADS`.
 - **No mid-flight cancellation.** Cancelling the MCP request does not kill the running
   `claude` subprocess; it finishes (bounded by `BRIDGE_TIMEOUT`).
 - **Depends on the `claude` CLI's output schema.** It parses `--output-format
   stream-json`; a future CLI change could require an update (the smoke test guards the
   tool surface, not the parser).
+- **Not independently security-audited.** Reviewed adversarially (incl. by separate AI
+  reviewers) but not professionally audited.
 
 ## Cost model
 

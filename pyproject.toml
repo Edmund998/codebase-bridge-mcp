@@ -16,7 +16,7 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Topic :: Software Development :: Libraries",
 ]
-dependencies = ["fastmcp>=2.0", "uvicorn>=0.30"]
+dependencies = ["fastmcp==3.4.2", "uvicorn>=0.30,<1"]
 
 # The single-file `uv run server.py` (PEP 723 inline deps) is the primary, zero-install
 # way to run this. This packaging block is optional -- it lets `pip install` / `uvx`

@@ -259,8 +259,8 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fastmcp", specifier = ">=2.0" },
-    { name = "uvicorn", specifier = ">=0.30" },
+    { name = "fastmcp", specifier = "==3.4.2" },
+    { name = "uvicorn", specifier = ">=0.30,<1" },
 ]
 
 [[package]]
