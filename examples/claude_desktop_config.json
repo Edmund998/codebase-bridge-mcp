@@ -1,0 +1,14 @@
+{
+  "_comment": "Merge the codebase-bridge block into ~/Library/Application Support/Claude/claude_desktop_config.json (macOS) or %APPDATA%/Claude/claude_desktop_config.json (Windows). Use the ABSOLUTE path to uv (run `which uv`) -- Claude Desktop does not inherit your shell PATH. Set --repo to the repo you want to explore.",
+  "mcpServers": {
+    "codebase-bridge": {
+      "command": "/opt/homebrew/bin/uv",
+      "args": [
+        "run",
+        "/ABSOLUTE/PATH/TO/codebase-bridge-mcp/server.py",
+        "--repo",
+        "/ABSOLUTE/PATH/TO/your-repo"
+      ]
+    }
+  }
+}

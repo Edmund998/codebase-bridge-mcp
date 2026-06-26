@@ -1,0 +1,21 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      # Verifies the MCP server boots and exposes the right tools/params over stdio.
+      # Does not call `claude` (no API key needed) -- the handshake doesn't shell out.
+      - name: Smoke test (MCP handshake + tool surface)
+        run: uv run tests/smoke.py
+      - name: Build wheel + sdist
+        run: uv build

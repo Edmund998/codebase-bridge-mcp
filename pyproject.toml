@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codebase-bridge-mcp"
+version = "0.1.0"
+description = "Read-only MCP server that lets a Claude client ask about and steer exploration of a local repo via headless Claude Code."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Edmund Gan" }]
+keywords = ["mcp", "claude", "claude-code", "model-context-protocol", "codebase"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = ["fastmcp>=2.0", "uvicorn>=0.30"]
+
+# The single-file `uv run server.py` (PEP 723 inline deps) is the primary, zero-install
+# way to run this. This packaging block is optional -- it lets `pip install` / `uvx`
+# expose a `codebase-bridge` command for those who prefer an installed entry point.
+[project.scripts]
+codebase-bridge = "server:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["server.py"]
+
+[tool.hatch.build.targets.sdist]
+include = ["server.py", "README.md", "LICENSE", "tests", "examples"]
