@@ -30,14 +30,22 @@ Run (http):   BRIDGE_TOKEN=$(openssl rand -hex 16) \
 
 Requires the `claude` CLI (Claude Code) installed and authenticated.
 
-Env knobs (all overridable by CLI flags):
+Env knobs (CLI flags take precedence where both exist):
   BRIDGE_REPO       repo dir Claude Code explores (default: current directory; --repo)
   BRIDGE_TRANSPORT  stdio (default) | http  (--transport)
-  BRIDGE_TOKEN      http-only bearer token, required on every request (UNSET = open)
+  BRIDGE_TOKEN      http bearer token; http REFUSES to start unless set (or
+                    --insecure-no-auth). Compared in constant time.
+  BRIDGE_HOST       http bind address (default 127.0.0.1; --host)
   BRIDGE_PORT       http listen port (default 8765)
+  BRIDGE_TIMEOUT    per-call wall-clock cap, seconds (default 240)
   BRIDGE_MODEL      default model for new threads / ephemeral calls (per-call `model`
                     arg overrides it; e.g. "sonnet" to make exploration cheaper)
+
+Tools: ask_codebase (explore + steer), bridge_cost (ledger), bridge_forget (reset
+a thread). SECURITY: read-only disables Edit/Write/Bash but the agent can still READ
+any file the user can (incl. secrets, and paths outside --repo); see README.
 """
+import hmac
 import json
 import os
 import subprocess
@@ -56,17 +64,32 @@ MODEL = os.environ.get("BRIDGE_MODEL", "").strip()
 # Read-only whitelist. Anything outside this list is auto-denied in -p mode
 # (non-interactive can't prompt), so the client cannot edit files or run shell.
 READ_ONLY_TOOLS = "Read Grep Glob"
-TIMEOUT_S = 240
+TIMEOUT_S = int(os.environ.get("BRIDGE_TIMEOUT", "240"))  # per-call wall-clock cap
 _EFFORTS = {"low", "medium", "high", "xhigh", "max"}  # claude --effort levels
+MAX_THREADS = 256        # FIFO-evict beyond this to bound memory
+MAX_THREAD_NAME = 128    # reject absurd thread names
+MAX_QUESTION_CHARS = 100_000  # guard ARG_MAX / runaway cost
 
 mcp = FastMCP(name="codebase-bridge")
 
 # --- session + cost state (in-memory, per server process) ---------------------
 # A "thread" is a friendly name the caller reuses to keep ONE Claude Code session
 # alive across questions: cheaper (prompt-cache hits) and contextual (no re-explore).
-_state_lock = threading.Lock()
+_state_lock = threading.Lock()           # guards the dicts below (quick mutations)
 _THREADS = {}  # name -> {session_id, model, model_actual, cost, calls}
-_EPHEMERAL = {"cost": 0.0, "calls": 0}  # no-thread one-off calls
+_EPHEMERAL = {"cost": 0.0, "calls": 0}   # no-thread one-off calls
+_thread_locks = {}  # name -> Lock, held across a whole same-thread call (serialize)
+
+
+def _thread_lock(thread):
+    """Return the per-thread lock, creating it under the state lock. Held across the
+    full birth/resume + _invoke so concurrent same-thread calls serialize (different
+    threads still run concurrently)."""
+    with _state_lock:
+        lk = _thread_locks.get(thread)
+        if lk is None:
+            lk = _thread_locks[thread] = threading.Lock()
+        return lk
 
 
 def _k(n):
@@ -106,14 +129,21 @@ def _invoke(question, session_id=None, model=None, effort=None):
     steps is the ordered list of tool actions Claude Code took (the exploration trail).
     Uses stream-json so the intermediate tool_use events are visible.
     """
-    cmd = ["claude", "-p", question, "--output-format", "stream-json", "--verbose",
+    if not REPO.is_dir():
+        return f"[bridge] target repo not found or not a directory: {REPO}", None, []
+    # Flags FIRST, then a `--` end-of-options separator, then the question -- so a
+    # question (or any value) starting with `-` can never be parsed as a claude flag
+    # (which could otherwise inject e.g. --dangerously-skip-permissions and defeat the
+    # read-only whitelist). Option VALUES use `=` form for the same reason.
+    cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose",
            "--allowedTools", READ_ONLY_TOOLS]
     if session_id:
-        cmd += ["--resume", session_id]
+        cmd.append(f"--resume={session_id}")
     if model:
-        cmd += ["--model", model]
+        cmd.append(f"--model={model}")
     if effort:
-        cmd += ["--effort", effort]
+        cmd.append(f"--effort={effort}")
+    cmd += ["--", question]
     try:
         proc = subprocess.run(cmd, cwd=str(REPO), capture_output=True,
                               text=True, timeout=TIMEOUT_S)
@@ -121,9 +151,9 @@ def _invoke(question, session_id=None, model=None, effort=None):
         return ("[bridge] `claude` CLI not found on PATH. Install Claude Code and "
                 "ensure `claude` is runnable."), None, []
     except subprocess.TimeoutExpired:
-        return f"[bridge] timed out after {TIMEOUT_S}s exploring the repo.", None, []
-    if proc.returncode != 0:
-        return f"[bridge] claude exited {proc.returncode}:\n{proc.stderr.strip()[:2000]}", None, []
+        return f"[bridge] claude timed out after {TIMEOUT_S}s (raise BRIDGE_TIMEOUT).", None, []
+    except OSError as e:  # e.g. E2BIG from an oversized question, permission errors
+        return f"[bridge] failed to launch claude: {e}", None, []
     # stream-json is JSONL: one event per line. Collect tool steps + final result.
     result, steps = None, []
     for line in proc.stdout.splitlines():
@@ -142,9 +172,16 @@ def _invoke(question, session_id=None, model=None, effort=None):
                     steps.append(_describe_step(b))
         elif ev.get("type") == "result":
             result = ev
-    if result is None:
-        return proc.stdout.strip(), None, steps
-    return result.get("result", proc.stdout.strip()), result, steps
+    # Surface the REAL error: claude reports model/API failures in the stdout result
+    # event (is_error), not stderr. Only fall back to stderr/returncode if absent.
+    if result is not None and not result.get("is_error"):
+        return result.get("result", proc.stdout.strip()), result, steps
+    if result is not None:  # is_error -> surface its message; no usable state
+        return (result.get("result")
+                or f"[bridge] claude reported an error (exit {proc.returncode})."), None, steps
+    if proc.returncode != 0:
+        return f"[bridge] claude exited {proc.returncode}:\n{proc.stderr.strip()[:2000]}", None, steps
+    return proc.stdout.strip(), None, steps
 
 
 def _cost_footer(result, thread, thread_state):
@@ -204,13 +241,22 @@ def ask_codebase(question: str, thread: str = "", model: str = "",
     Each answer ends with a [bridge] cost footer (call cost + cache hit rate, plus the
     thread's running total). Call bridge_cost for the full ledger.
     """
+    question = question or ""
     model = (model or "").strip()
     effort = (effort or "").strip().lower()
+    thread = (thread or "").strip()
     notes = ""
+    if len(question) > MAX_QUESTION_CHARS:
+        return f"[bridge] question too long ({len(question)} > {MAX_QUESTION_CHARS} chars)."
     if effort and effort not in _EFFORTS:
         notes += (f"[bridge] NOTE: ignoring unknown effort '{effort}' "
                   f"(valid: {', '.join(sorted(_EFFORTS))}).\n")
         effort = ""
+    if model.startswith("-"):  # belt-and-suspenders vs flag injection
+        notes += f"[bridge] NOTE: ignoring invalid model '{model}' (leading '-').\n"
+        model = ""
+    if len(thread) > MAX_THREAD_NAME:
+        return f"[bridge] thread name too long ({len(thread)} > {MAX_THREAD_NAME})."
 
     # Ephemeral: no thread -> fresh session, no state kept.
     if not thread:
@@ -222,41 +268,59 @@ def ask_codebase(question: str, thread: str = "", model: str = "",
                 _EPHEMERAL["calls"] += 1
         return _render(ans, result, "", None, steps, show_steps, notes)
 
-    with _state_lock:
-        st = _THREADS.get(thread)
-
-    # Thread birth: bind the model, start a fresh session, capture its id.
-    if st is None:
-        bind_model = model or (MODEL or "")
-        ans, result, steps = _invoke(question, model=bind_model or None,
-                                     effort=effort or None)
-        if result is None:
-            return _render(ans, None, thread, None, steps, show_steps, notes)
+    # Hold the per-thread lock across the WHOLE call so concurrent same-thread
+    # requests serialize (no double-birth / clobbered session/cost).
+    with _thread_lock(thread):
         with _state_lock:
-            st = _THREADS[thread] = {
-                "session_id": result.get("session_id"),
-                "model": bind_model,
-                "model_actual": _model_label(result),
-                "cost": result.get("total_cost_usd") or 0.0,
-                "calls": 1,
-            }
+            st = _THREADS.get(thread)
+
+        # Thread birth: bind the model, start a fresh session, capture its id.
+        if st is None:
+            bind_model = model or (MODEL or "")
+            ans, result, steps = _invoke(question, model=bind_model or None,
+                                         effort=effort or None)
+            if result is None:
+                return _render(ans, None, thread, None, steps, show_steps, notes)
+            sid = result.get("session_id")
+            if not sid:
+                # No session id -> can't resume later. Answer as a one-off rather
+                # than create broken thread state that silently never resumes.
+                with _state_lock:
+                    _EPHEMERAL["cost"] += result.get("total_cost_usd") or 0.0
+                    _EPHEMERAL["calls"] += 1
+                notes += (f"[bridge] NOTE: no session id returned; answered thread "
+                          f"'{thread}' as a one-off (follow-ups won't resume).\n")
+                return _render(ans, result, "", None, steps, show_steps, notes)
+            with _state_lock:
+                while len(_THREADS) >= MAX_THREADS:  # FIFO evict oldest
+                    _THREADS.pop(next(iter(_THREADS)), None)
+                st = _THREADS[thread] = {
+                    "session_id": sid,
+                    "model": bind_model,
+                    "model_actual": _model_label(result),
+                    "cost": result.get("total_cost_usd") or 0.0,
+                    "calls": 1,
+                }
+            return _render(ans, result, thread, st, steps, show_steps, notes)
+
+        # Thread resume: model is fixed for the session. Only NOTE a real switch
+        # (requested differs from both the bound alias AND the resolved model id --
+        # so re-passing the same effective model doesn't trigger a false refusal).
+        if (model and model != st["model"]
+                and model not in (st.get("model_actual") or "")):
+            notes += (f"[bridge] NOTE: thread '{thread}' is bound to model "
+                      f"'{st['model'] or st.get('model_actual') or 'default'}'; "
+                      f"ignoring requested '{model}'. Switching models reprocesses the "
+                      f"whole session -- start a new thread for a different model.\n")
+        ans, result, steps = _invoke(question, session_id=st["session_id"],
+                                     model=st["model"] or None, effort=effort or None)
+        if result is not None:
+            with _state_lock:
+                st["cost"] += result.get("total_cost_usd") or 0.0
+                st["calls"] += 1
+                if result.get("session_id"):  # id can rotate on resume; keep latest
+                    st["session_id"] = result["session_id"]
         return _render(ans, result, thread, st, steps, show_steps, notes)
-
-    # Thread resume: lock to the bound model (refuse a switch -- it's expensive).
-    if model and model != st["model"]:
-        notes += (f"[bridge] NOTE: thread '{thread}' is bound to model "
-                  f"'{st['model'] or 'default'}'; ignoring requested '{model}'. "
-                  f"Switching models reprocesses the whole session -- start a new "
-                  f"thread for a different model.\n")
-    ans, result, steps = _invoke(question, session_id=st["session_id"],
-                                 model=st["model"] or None, effort=effort or None)
-    if result is not None:
-        with _state_lock:
-            st["cost"] += result.get("total_cost_usd") or 0.0
-            st["calls"] += 1
-            if result.get("session_id"):  # id can rotate on resume; keep the latest
-                st["session_id"] = result["session_id"]
-    return _render(ans, result, thread, st, steps, show_steps, notes)
 
 
 @mcp.tool
@@ -277,6 +341,23 @@ def bridge_cost() -> str:
     return "\n".join(lines)
 
 
+@mcp.tool
+def bridge_forget(thread: str = "") -> str:
+    """Drop a thread's session so the next call to that name starts fresh. Pass a
+    thread name to forget just that one, or omit it to forget ALL threads. The cost
+    ledger entry is cleared with it."""
+    thread = (thread or "").strip()
+    with _state_lock:
+        if thread:
+            existed = _THREADS.pop(thread, None) is not None
+            _thread_locks.pop(thread, None)
+            return f"[bridge] {'forgot' if existed else 'no such'} thread '{thread}'."
+        n = len(_THREADS)
+        _THREADS.clear()
+        _thread_locks.clear()
+    return f"[bridge] forgot {n} thread(s)."
+
+
 class _TokenAuth:
     """Pure-ASGI bearer-token gate. Forwards lifespan/websocket scopes untouched
     so FastMCP's session manager still starts; only HTTP requests are checked."""
@@ -286,13 +367,16 @@ class _TokenAuth:
         self.token = token
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and self.token:
+        if self.token and scope["type"] in ("http", "websocket"):
             headers = dict(scope.get("headers") or [])
             auth = headers.get(b"authorization", b"").decode()
-            if auth != f"Bearer {self.token}":
-                await JSONResponse({"error": "unauthorized"}, status_code=401)(
-                    scope, receive, send
-                )
+            if not hmac.compare_digest(auth, f"Bearer {self.token}"):  # constant-time
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await JSONResponse({"error": "unauthorized"}, status_code=401)(
+                        scope, receive, send
+                    )
                 return
         await self.app(scope, receive, send)
 
@@ -304,21 +388,26 @@ def _run_stdio():
     mcp.run()  # FastMCP default transport is stdio
 
 
-def _run_http():
+def _run_http(host, insecure):
     import uvicorn
 
-    if not TOKEN:
-        print("[bridge] WARNING: BRIDGE_TOKEN unset -- server is OPEN to anyone "
-              "with the URL. Set BRIDGE_TOKEN to require a bearer token.",
+    if not TOKEN and not insecure:
+        print("[bridge] ERROR: http transport requires BRIDGE_TOKEN. Set it, or pass "
+              "--insecure-no-auth to run an OPEN server (only behind your own auth).",
               file=sys.stderr)
-    print(f"[bridge] http | listen=http://localhost:{PORT}/mcp | repo={REPO} | "
+        raise SystemExit(2)
+    if not TOKEN:
+        print(f"[bridge] WARNING: OPEN server (no token) -- anyone who can reach "
+              f"{host}:{PORT} can read your repo via this tool.", file=sys.stderr)
+    print(f"[bridge] http | listen=http://{host}:{PORT}/mcp | repo={REPO} | "
           f"tools={READ_ONLY_TOOLS} (read-only)", file=sys.stderr)
     app = _TokenAuth(mcp.http_app(), TOKEN)
-    uvicorn.run(app, host="0.0.0.0", port=PORT)
+    uvicorn.run(app, host=host, port=PORT)
 
 
 def main():
     import argparse
+    import shutil
 
     global REPO
     parser = argparse.ArgumentParser(
@@ -330,10 +419,27 @@ def main():
     parser.add_argument(
         "--repo", default=None,
         help="repo directory Claude Code explores (overrides BRIDGE_REPO; default cwd)")
+    parser.add_argument(
+        "--host", default=os.environ.get("BRIDGE_HOST", "127.0.0.1"),
+        help="http bind address (default 127.0.0.1; set 0.0.0.0 only deliberately)")
+    parser.add_argument(
+        "--insecure-no-auth", action="store_true",
+        help="allow http transport WITHOUT a token (open server -- explicit opt-in)")
     args = parser.parse_args()
     if args.repo:
         REPO = Path(args.repo).resolve()
-    (_run_http if args.transport == "http" else _run_stdio)()
+
+    # Startup diagnostics (stderr only): surface misconfig before the first call.
+    if not REPO.is_dir():
+        print(f"[bridge] WARNING: --repo path is not a directory: {REPO}", file=sys.stderr)
+    if shutil.which("claude") is None:
+        print("[bridge] WARNING: `claude` not found on PATH -- ask_codebase will fail "
+              "until Claude Code is installed and authenticated.", file=sys.stderr)
+
+    if args.transport == "http":
+        _run_http(args.host, args.insecure_no_auth)
+    else:
+        _run_stdio()
 
 
 if __name__ == "__main__":

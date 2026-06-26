@@ -54,7 +54,7 @@ def main():
         send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in (read_id(2).get("result") or {}).get("tools", [])}
 
-        for expected in ("ask_codebase", "bridge_cost"):
+        for expected in ("ask_codebase", "bridge_cost", "bridge_forget"):
             if expected not in tools:
                 failures.append(f"missing tool: {expected}")
 
@@ -76,8 +76,8 @@ def main():
         for f in failures:
             print("  -", f)
         return 1
-    print("SMOKE PASS: handshake ok, tools = ask_codebase + bridge_cost, "
-          "params = question/thread/model/effort/show_steps")
+    print("SMOKE PASS: handshake ok, tools = ask_codebase + bridge_cost + "
+          "bridge_forget, params = question/thread/model/effort/show_steps")
     return 0
 
 

@@ -39,6 +39,7 @@ Claude client  --MCP-->  codebase-bridge  -->  claude -p (Read/Grep/Glob only)
 | ---- | ------------ |
 | `ask_codebase(question, thread="", model="", effort="", show_steps=False)` | Explore the repo read-only and answer. |
 | `bridge_cost()` | Return the per-thread + grand-total cost ledger for this server process. |
+| `bridge_forget(thread="")` | Drop a thread's session (or all threads) so the next call starts fresh. |
 
 `ask_codebase` parameters:
 
@@ -106,13 +107,17 @@ claude.ai reaches servers from Anthropic's cloud, so it needs a public URL + tok
 
 ```sh
 export BRIDGE_TOKEN=$(openssl rand -hex 16); echo "token: $BRIDGE_TOKEN"
-uv run server.py --transport http --repo /ABS/PATH/your-repo   # :8765
+uv run server.py --transport http --repo /ABS/PATH/your-repo   # 127.0.0.1:8765
 cloudflared tunnel --url http://localhost:8765                  # new terminal
 ```
 
+http transport **refuses to start without `BRIDGE_TOKEN`** (pass `--insecure-no-auth`
+to deliberately run an open server, e.g. when you front it with your own auth). It
+binds **`127.0.0.1`** by default — the tunnel connects to localhost; set `--host
+0.0.0.0` only if you really need other interfaces. The token check is constant-time.
+
 Add `https://<tunnel>.trycloudflare.com/mcp` (no trailing slash) as a custom connector
-in claude.ai with the bearer token. A `trycloudflare` URL is public, so **don't run
-http mode without `BRIDGE_TOKEN`**.
+in claude.ai with the bearer token.
 
 ## Configuration
 
@@ -122,18 +127,47 @@ All knobs have CLI flags and/or env vars:
 | --- | --- | ------- | ------- |
 | `BRIDGE_REPO` | `--repo` | current dir | repo Claude Code explores |
 | `BRIDGE_TRANSPORT` | `--transport` | `stdio` | `stdio` or `http` |
-| `BRIDGE_TOKEN` | — | unset | http-only bearer token (OPEN if unset) |
+| `BRIDGE_TOKEN` | — | unset | http bearer token (http refuses to start unless set or `--insecure-no-auth`) |
+| `BRIDGE_HOST` | `--host` | `127.0.0.1` | http bind address |
 | `BRIDGE_PORT` | — | `8765` | http listen port |
+| `BRIDGE_TIMEOUT` | — | `240` | per-call wall-clock cap (seconds) |
 | `BRIDGE_MODEL` | — | Claude Code default | default model for new threads / ephemeral calls |
+| — | `--insecure-no-auth` | off | allow http without a token (explicit opt-in) |
 
 ## Security
 
-- **Read-only by construction.** The `--allowedTools "Read Grep Glob"` whitelist means
-  the spawned agent cannot Edit, Write, or run Bash — it can only read and search your
-  repo. There is no path for the client to modify files or run shell commands.
-- **http mode exposes a read path to your repo.** Protect it with `BRIDGE_TOKEN`
-  (requests without `Authorization: Bearer <token>` get 401). For stronger setups,
-  front the tunnel with Cloudflare Access.
+This project has **not been independently security-audited.** Read this section
+before pointing it at anything sensitive.
+
+- **Read-only protects integrity, not confidentiality.** The `--allowedTools
+  "Read Grep Glob"` whitelist disables Edit / Write / Bash, so the spawned agent
+  cannot modify files or run shell commands. It **can still read** any file your user
+  account can — including secrets like `.env`, `~/.ssh/id_rsa`, `~/.aws/credentials`,
+  and tokens — and return their contents to the MCP client. "Read-only" is about *not
+  changing* your repo, **not** about keeping data private.
+- **`--repo` is a working directory, not a sandbox.** Claude Code's `Read` accepts
+  absolute paths and `../`, so reads are **not confined** to the target repo. Treat the
+  tool as able to read anything the host user can. For real confinement, run it under an
+  OS sandbox / container / low-privilege user with only the intended repo mounted.
+- **Prompt injection.** Untrusted instructions living *inside* repo files could try to
+  steer the agent toward reading unrelated local files. Don't run it against untrusted
+  repositories with secrets present on the same machine.
+- **Argument-injection hardened.** The question and options are passed as a subprocess
+  argv list after a `--` end-of-options separator, so a question or value starting with
+  `-` cannot be reinterpreted as a `claude` flag (no shell is ever invoked).
+- **http transport.** Refuses to start without `BRIDGE_TOKEN` (override with
+  `--insecure-no-auth`), binds `127.0.0.1` by default, and compares the bearer token in
+  constant time. For stronger setups, front the tunnel with Cloudflare Access.
+
+## Known limitations
+
+- **State is in-memory and per-process.** Thread sessions and the cost ledger reset on
+  restart; there is no persistence (by design for now).
+- **No mid-flight cancellation.** Cancelling the MCP request does not kill the running
+  `claude` subprocess; it finishes (bounded by `BRIDGE_TIMEOUT`).
+- **Depends on the `claude` CLI's output schema.** It parses `--output-format
+  stream-json`; a future CLI change could require an update (the smoke test guards the
+  tool surface, not the parser).
 
 ## Cost model
 
