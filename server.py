@@ -44,31 +44,89 @@ Env knobs (CLI flags take precedence where both exist):
   BRIDGE_THREAD_TTL      idle seconds before a thread session is dropped (default
                          1800; 0 disables idle expiry)
   BRIDGE_MAX_THREADS     live-thread cap before LRU eviction (default 256)
+  BRIDGE_CONFINE_READS   1 (default) = PreToolUse hook confines reads to --repo;
+                         0 = allow reads anywhere (trusted local cross-repo use)
 
 Tools: ask_codebase (explore + steer), bridge_cost (ledger), bridge_forget (reset
-a thread). SECURITY: read-only disables Edit/Write/Bash but the agent can still READ
-any file the user can (incl. secrets, and paths outside --repo); see README.
+a thread). SECURITY (enforced at claude's tool-dispatch layer; see README): --tools
+makes the built-in set EXCLUSIVELY Read/Grep/Glob (no Bash/Edit/Write/agents), and a
+PreToolUse hook confines those reads to --repo. Strong + deterministic, but not a
+kernel sandbox -- for untrusted/remote exposure, also wrap in an OS sandbox.
 """
-import hmac
 import json
 import os
-import subprocess
+import shlex
 import sys
-import threading
-import time
 from pathlib import Path
 
-from fastmcp import FastMCP
-from starlette.responses import JSONResponse
+# --- PreToolUse hook fast-path -------------------------------------------------
+# `claude` runs this script once per tool call (registered via --settings) to gate
+# every tool BEFORE it executes. It enforces, deterministically and host-side (the
+# model cannot reason around it): (1) deny-by-default -- only Read/Grep/Glob; and
+# (2) reads confined to the target repo. We short-circuit here, before importing
+# fastmcp/uvicorn, so each hook invocation stays cheap (stdlib only).
+_ALLOWED_HOOK_TOOLS = ("Read", "Grep", "Glob")
+
+
+def _run_hook(repo):
+    repo = Path(repo).resolve()
+    try:
+        ev = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        ev = {}
+    name = ev.get("tool_name") or ev.get("toolName") or ""
+    inp = ev.get("tool_input") or ev.get("toolInput") or {}
+
+    def emit(decision, reason=""):
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason}}))
+        raise SystemExit(0)
+
+    if name not in _ALLOWED_HOOK_TOOLS:
+        emit("deny", f"{name or 'this tool'} is disabled (read-only bridge).")
+    target = inp.get("file_path") or inp.get("path")
+    if target:
+        tp = Path(target)
+        if not tp.is_absolute():
+            tp = repo / tp
+        try:
+            tp.resolve().relative_to(repo)
+        except ValueError:
+            emit("deny", f"path '{target}' is outside the target repo.")
+    emit("allow")
+
+
+if "--hook" in sys.argv:
+    _i = sys.argv.index("--hook")
+    _run_hook(sys.argv[_i + 1] if _i + 1 < len(sys.argv) else os.getcwd())
+    raise SystemExit(0)
+
+import hmac          # noqa: E402  (heavy imports deferred past the hook fast-path)
+import subprocess    # noqa: E402
+import threading     # noqa: E402
+import time          # noqa: E402
+
+from fastmcp import FastMCP          # noqa: E402
+from starlette.responses import JSONResponse  # noqa: E402
 
 TOKEN = os.environ.get("BRIDGE_TOKEN", "").strip()
 REPO = Path(os.environ.get("BRIDGE_REPO", os.getcwd())).resolve()
 PORT = int(os.environ.get("BRIDGE_PORT", "8765"))
 MODEL = os.environ.get("BRIDGE_MODEL", "").strip()
 
-# Read-only whitelist. Anything outside this list is auto-denied in -p mode
-# (non-interactive can't prompt), so the client cannot edit files or run shell.
+# Read-only enforcement (verified empirically; see README "Security"):
+#   --tools is the EXCLUSIVE built-in tool set (unlike the ADDITIVE --allowedTools,
+#     which lets unlisted tools still run). "Read Grep Glob" => no Bash/Edit/Write/
+#     agents/etc. exist at all.
+#   --strict-mcp-config drops any host-configured MCP tools.
+#   The PreToolUse hook (BRIDGE_CONFINE_READS, default on) then denies any non-
+#     Read/Grep/Glob tool AND any read whose path escapes the target repo -- the one
+#     thing no claude flag does (Read accepts absolute paths by design).
 READ_ONLY_TOOLS = "Read Grep Glob"
+_THIS_FILE = str(Path(__file__).resolve())
+CONFINE_READS = os.environ.get("BRIDGE_CONFINE_READS", "1") != "0"
 TIMEOUT_S = int(os.environ.get("BRIDGE_TIMEOUT", "240"))  # per-call wall-clock cap
 _EFFORTS = {"low", "medium", "high", "xhigh", "max"}  # claude --effort levels
 MAX_THREADS = int(os.environ.get("BRIDGE_MAX_THREADS", "256"))   # LRU-evict beyond
@@ -170,7 +228,17 @@ def _invoke(question, session_id=None, model=None, effort=None):
     # (which could otherwise inject e.g. --dangerously-skip-permissions and defeat the
     # read-only whitelist). Option VALUES use `=` form for the same reason.
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose",
-           "--allowedTools", READ_ONLY_TOOLS]
+           "--tools", READ_ONLY_TOOLS,  # EXCLUSIVE built-in tool set (not additive)
+           "--strict-mcp-config"]       # ignore any host-configured MCP tools
+    if CONFINE_READS:
+        # Register THIS script as a PreToolUse hook: deny-by-default + confine reads
+        # to REPO. Passed as --settings (a JSON string) so the user's auth/config is
+        # untouched. Invoked with bare python (sys.executable) -> no fastmcp import.
+        hook_cmd = (f"{shlex.quote(sys.executable)} {shlex.quote(_THIS_FILE)} "
+                    f"--hook {shlex.quote(str(REPO))}")
+        settings = {"hooks": {"PreToolUse": [
+            {"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd}]}]}}
+        cmd += ["--settings", json.dumps(settings)]
     if session_id:
         cmd.append(f"--resume={session_id}")
     if model:

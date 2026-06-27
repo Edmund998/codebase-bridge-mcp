@@ -4,10 +4,11 @@ A read-only [MCP](https://modelcontextprotocol.io) server that lets a Claude cli
 (Claude Desktop, Claude Code, or claude.ai) **ask questions about — and steer
 exploration of — a local repository without attaching files.**
 
-`ask_codebase` runs headless Claude Code (`claude -p`) inside your repo with a
-**read-only** tool whitelist (`Read Grep Glob` — no Edit, Write, or Bash), so a
-disposable agent explores the code and returns a synthesized, `file:line` answer. The
-client never touches your filesystem directly.
+`ask_codebase` runs headless Claude Code (`claude -p`) inside your repo with an
+**exclusive** read-only tool set (`Read Grep Glob` — no Edit, Write, Bash, agents, or
+MCP) and a hook that **confines reads to the target repo**, so a disposable agent
+explores the code and returns a synthesized, `file:line` answer. See
+[Security](#security) for exactly what is and isn't enforced.
 
 ```
 Claude client  --MCP-->  codebase-bridge  -->  claude -p (Read/Grep/Glob only)
@@ -135,39 +136,48 @@ All knobs have CLI flags and/or env vars:
 | `BRIDGE_MAX_CONCURRENT` | — | `4` | cap on concurrent `claude` subprocesses (DoS/cost guard) |
 | `BRIDGE_THREAD_TTL` | — | `1800` | idle seconds before a thread session is dropped (`0` = never) |
 | `BRIDGE_MAX_THREADS` | — | `256` | live-thread cap before LRU eviction |
+| `BRIDGE_CONFINE_READS` | — | `1` | PreToolUse hook confines reads to `--repo` (`0` = read anywhere) |
 | — | `--insecure-no-auth` | off | allow http without a token (explicit opt-in; refused on non-loopback host) |
 
 ## Security
 
-This project has **not been independently security-audited.** Read this section
-before pointing it at anything sensitive.
+This project has **not been independently security-audited.** It is hardened, and the
+guarantees below are enforced and were verified empirically — but read this before
+exposing it to untrusted input.
 
-- **Read-only protects integrity, not confidentiality.** The `--allowedTools
-  "Read Grep Glob"` whitelist disables Edit / Write / Bash, so the spawned agent
-  cannot modify files or run shell commands. It **can still read** any file your user
-  account can — including secrets like `.env`, `~/.ssh/id_rsa`, `~/.aws/credentials`,
-  and tokens — and return their contents to the MCP client. "Read-only" is about *not
-  changing* your repo, **not** about keeping data private.
-- **`--repo` is a working directory, not a sandbox.** Claude Code's `Read` accepts
-  absolute paths and `../`, so reads are **not confined** to the target repo. Treat the
-  tool as able to read anything the host user can. For real confinement, run it under an
-  OS sandbox / container / low-privilege user with only the intended repo mounted.
-- **Prompt injection.** Untrusted instructions living *inside* repo files could try to
-  steer the agent toward reading unrelated local files. Don't run it against untrusted
-  repositories with secrets present on the same machine.
-- **Argument-injection hardened.** The question and options are passed as a subprocess
-  argv list after a `--` end-of-options separator, so a question or value starting with
-  `-` cannot be reinterpreted as a `claude` flag (no shell is ever invoked).
-- **The server's own secrets aren't inherited.** `BRIDGE_*` env vars (including
-  `BRIDGE_TOKEN`) are stripped from the `claude` child's environment, so the agent
-  can't read them back (e.g. via `/proc/self/environ`) and leak the token that gates
-  the endpoint. Other host env vars are still inherited (claude needs them) and remain
-  readable — consistent with the integrity-not-confidentiality boundary above.
+**What is enforced (default), at Claude's tool-dispatch layer:**
+
+- **Exclusive read-only tool set.** The agent is launched with `--tools "Read Grep
+  Glob"` — the *exclusive* built-in tool flag (unlike `--allowedTools`, which is merely
+  additive and lets unlisted tools still run). The agent literally has **no Bash, Edit,
+  Write, agent/subagent, or MCP tool** — verified: it reports only `Read/Grep/Glob`.
+- **Reads confined to `--repo`.** A `PreToolUse` hook (this script, registered via
+  `--settings`) runs host-side before every tool call and **denies any read whose path
+  resolves outside the target repo** (absolute paths, `../`, `/proc/self/environ`, etc.)
+  — verified: reading `/etc/hosts` is rejected with "outside the target repo". This is
+  the one thing no `claude` flag does (Read accepts absolute paths by design). Disable
+  with `BRIDGE_CONFINE_READS=0` for trusted local cross-repo use.
+- **No shell injection / no flag injection.** Argv list (no shell); the question is
+  passed after a `--` end-of-options separator so it can't be reparsed as a flag.
+- **The server's own secrets aren't inherited.** `BRIDGE_*` env vars (incl.
+  `BRIDGE_TOKEN`) are stripped from the child env, and `/proc/self/environ` is outside
+  the repo so the read hook blocks it too.
 - **http transport.** Refuses to start without `BRIDGE_TOKEN` (override with
-  `--insecure-no-auth`, itself refused on a non-loopback host), binds `127.0.0.1` by
-  default, and compares the bearer token in constant time. Concurrent `claude`
-  subprocesses are capped (`BRIDGE_MAX_CONCURRENT`) to bound CPU/cost. For stronger
-  setups, front the tunnel with Cloudflare Access.
+  `--insecure-no-auth`, itself refused on a non-loopback host), binds `127.0.0.1`,
+  constant-time token compare, concurrent subprocesses capped (`BRIDGE_MAX_CONCURRENT`).
+
+**The honest caveats:**
+
+- **This is policy enforcement, not a kernel sandbox.** The tool restriction and read
+  hook are evaluated by Claude Code host-side and are deterministic (the model can't
+  reason around them), but they are not an OS-level boundary. For a **fully untrusted**
+  client (e.g. exposed over a public tunnel), additionally wrap the process in an OS
+  sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux, or a container) so even a
+  hypothetical `claude`/Node compromise can't escape. (`code.claude.com/docs/sandboxing`.)
+- **Files *inside* the repo are readable** — including any secrets committed there
+  (`.env`, keys). Point it at repos you trust to expose.
+- **Prompt injection.** Untrusted content inside repo files could try to misdirect the
+  agent; the read-confinement hook limits the blast radius to the repo itself.
 
 ## Known limitations
 
