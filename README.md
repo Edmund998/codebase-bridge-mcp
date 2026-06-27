@@ -1,8 +1,9 @@
 # codebase-bridge-mcp
 
-A read-only [MCP](https://modelcontextprotocol.io) server that lets a Claude client
-(Claude Desktop, Claude Code, or claude.ai) **ask questions about — and steer
-exploration of — a local repository without attaching files.**
+A read-only [MCP](https://modelcontextprotocol.io) server that lets a Claude chat — in
+the desktop or web app — explore your local repository and answer questions about it,
+returning synthesized answers with `file:line` references. **No copy-pasting files, no
+giving the chat write access to your machine.**
 
 `ask_codebase` runs headless Claude Code (`claude -p`) inside your repo with an
 **exclusive** read-only tool set (`Read Grep Glob` — no Edit, Write, Bash, agents, or
@@ -15,16 +16,22 @@ Claude client  --MCP-->  codebase-bridge  -->  claude -p (Read/Grep/Glob only)
                                                 └─ explores /path/to/your/repo
 ```
 
-## Why
+## Why I built this
 
-- **No file-shuffling.** Ask "how does auth work?" instead of hunting for and pasting
-  files into chat.
-- **Turn-based steering.** Reuse a `thread` to keep one session alive and redirect it
-  ("no, the token check is in `middleware.py` — look there"). Follow-ups stay in
-  context and hit the prompt cache.
-- **See its work.** `show_steps` returns the exploration trail (what it read/grepped).
-- **Know the cost.** Every answer footers the call cost + cache-hit rate, read from
-  Claude's own usage data; `bridge_cost` reports the running total.
+I do my best thinking about a problem in a conversational Claude chat, not in a coding
+agent — the back-and-forth on an idea tends to go deeper there. But every time I wanted
+to ask about a specific part of my code, I had to go hunting for the right file, find
+the relevant section, and paste it in by hand — every single question. It broke the
+flow exactly when I wanted to think freely.
+
+I went looking for something to close the gap and found the existing codebase tools all
+point the wrong way: filesystem and repo-packing servers (like Repomix) feed a coding
+agent that already has your repo, and structural-index servers (like
+codebase-memory-mcp) need a coding agent to be the brain. Nothing brought a finished,
+read-only answer about my code into the chat where I was actually thinking. So I built
+it: it shells out to a headless, read-only Claude scoped to a single repo (Read/Grep/Glob
+only — no Write, no Bash), and hands the synthesized answer back to my chat. I can
+interrogate my codebase mid-conversation without ever leaving the thinking.
 
 ## Requirements
 
